@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<title>WebAR ナビ（1本ルート＋カルマン補正）</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<style>
+  body { margin:0; overflow:hidden; background:#000; color:#fff; font-family:sans-serif; text-align:center; }
+  #camera { width:100vw; height:100vh; object-fit:cover; position:absolute; top:0; left:0; z-index:-1; }
+  #info { position:absolute; top:10px; left:10px; background:rgba(0,0,0,0.6); padding:10px; border-radius:8px; z-index:1; white-space:pre-wrap; }
+  #image { position:absolute; bottom:180px; left:50%; transform:translateX(-50%); width:300px; height:300px; object-fit:contain; display:none; z-index:1; background:black; }
+  .btn { position:absolute; left:50%; transform:translateX(-50%); background-color:#007BFF; color:white; border:none; padding:10px 20px; font-size:14px; border-radius:8px; cursor:pointer; z-index:2; display:none; }
+  #patternBtn { bottom:70px; }
+  #nextBtn { bottom:20px; }
+  .img-nav { position:absolute; bottom:260px; z-index:2; font-size:20px; background:rgba(0,0,0,0.5); color:white; border:none; padding:5px 15px; cursor:pointer; border-radius:6px; }
+  #prevBtn { left:10%; }
+  #nextImgBtn { right:10%; }
+</style>
+</head>
+<body>
+
+<video id="camera" autoplay playsinline muted></video>
+<div id="info">位置情報取得中...</div>
+<img id="image" src="" alt="スポット画像" />
+<button class="btn" id="patternBtn" onclick="switchPattern()">English</button>
+<button class="btn" id="nextBtn" onclick="goToNextSpot()">このスポットは完了</button>
+<button class="img-nav" id="prevBtn" onclick="showPrevImage()" style="display:none;">←</button>
+<button class="img-nav" id="nextImgBtn" onclick="showNextImage()" style="display:none;">→</button>
+<audio id="audio" src=""></audio>
+
+<script>
+/* ------------------------------
+1本ルートの座標データ（paths）*/
+const route = [
+  { name: "スタート", lat: 35.693024, lon: 140.050842, radius: 0, images: ["image0.jpeg", "image1.jpeg"], audio: { A:"spot1.ja.mp3", B:"spot1.en.mp3", C:"spot1.ch.mp3" } },
+  { name: "曲がり角右", lat: 35.692836, lon: 140.050920, radius: 10, images: ["image3.jpeg", "image11.jpeg"], audio: { A:"spot3,4.ja.mp3", B:"spot3,4.en.mp3", C:"spot3,4.ch.mp3" } },
+  { name: "曲がり角右１", lat: 35.692869, lon: 140.050303, radius: 10, images: ["image4.jpeg", "image13.jpeg"], audio: { A:"spot3,4.ja.mp3", B:"spot3,4.en.mp3", C:"spot3,4.ch.mp3" } },
+  { name: "曲がり角右２", lat: 35.693349, lon: 140.050337, radius: 10, images: ["image5.jpeg", "image14.jpeg"], audio: { A:"spot5,6.ja.mp3", B:"spot5,6.en.mp3", C:"spot5,6.ch.mp3" } },
+  { name: "目的地", lat: 35.693014, lon: 140.050941, radius: 10, images: ["image7.jpeg", "image16.jpeg"], audio: { A:"spot7,8.ja.mp3", B:"spot7,8.en.mp3", C:"spot7,8.ch.mp3" } }
+];
+
+/* ------------------------------
+変数 */
+let currentIndex = 0;
+let hasEnteredSpot = false;
+let currentSpot = null;
+let currentPattern = "A";
+let imageIndex = 0;
+
+/* カルマンフィルタ用変数 */
+let x = 0, P = 1, Q = 0.0001, R = 5; // 状態、誤差共分散、プロセスノイズ、観測ノイズ
+let lastLat = null, lastLon = null;
+
+const camera = document.getElementById("camera");
+const info = document.getElementById("info");
+const image = document.getElementById("image");
+const nextBtn = document.getElementById("nextBtn");
+const patternBtn = document.getElementById("patternBtn");
+const audio = document.getElementById("audio");
+const prevBtn = document.getElementById("prevBtn");
+const nextImgBtn = document.getElementById("nextImgBtn");
+
+/* ------------------------------
+カメラ起動 */
+navigator.mediaDevices.getUserMedia({ video:{ facingMode:"environment" }, audio:false })
+  .then(stream => camera.srcObject = stream)
+  .catch(err => alert("カメラへのアクセスに失敗しました: "+err));
+
+/* ------------------------------
+距離計算 */
+function getDistance(lat1, lon1, lat2, lon2){
+  const R = 6371000;
+  const dLat = (lat2 - lat1) * Math.PI/180;
+  const dLon = (lon2 - lon1) * Math.PI/180;
+  const a = Math.sin(dLat/2)**2 + Math.cos(lat1*Math.PI/180)*Math.cos(lat2*Math.PI/180)*Math.sin(dLon/2)**2;
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+  return R * c;
+}
+
+/* ------------------------------
+カルマンフィルタによる位置補正 */
+function kalman(lat, lon){
+  if(lastLat===null){ lastLat=lat; lastLon=lon; return {lat, lon}; }
+
+  // 緯度
+  x = lastLat;
+  P = P + Q;
+  const K = P / (P + R);
+  const newLat = x + K*(lat - x);
+  P = (1 - K)*P;
+  lastLat = newLat;
+
+  // 経度
+  x = lastLon;
+  P = P + Q;
+  const K2 = P / (P + R);
+  const newLon = x + K2*(lon - x);
+  P = (1 - K2)*P;
+  lastLon = newLon;
+
+  return { lat: newLat, lon: newLon };
+}
+
+/* ------------------------------
+スポット判定 */
+function checkProximity(lat, lon){
+  if(currentIndex >= route.length){
+    info.innerText = "すべてのスポットを通過しました。";
+    hideAllUI();
+    return;
+  }
+
+  const spot = route[currentIndex];
+  const distance = getDistance(lat, lon, spot.lat, spot.lon);
+  const range = spot.radius || 10;
+
+  info.innerText =
+    `現在地: 緯度 ${lat.toFixed(6)}, 経度 ${lon.toFixed(6)}\n` +
+    `次のスポット: ${spot.name} (${currentIndex+1}/${route.length})\n` +
+    `残り距離: ${distance.toFixed(1)}m`;
+
+  if(!hasEnteredSpot && distance < range){
+    showSpot(spot);
+  }
+}
+
+/* ------------------------------
+スポット表示 */
+function showSpot(spot){
+  currentSpot = spot;
+  hasEnteredSpot = true;
+  imageIndex = 0;
+
+  audio.src = spot.audio[currentPattern];
+  image.src = spot.images[imageIndex];
+  image.style.display = "block";
+  nextBtn.style.display = "block";
+  patternBtn.style.display = "block";
+  prevBtn.style.display = spot.images.length>1 ? "block":"none";
+  nextImgBtn.style.display = spot.images.length>1 ? "block":"none";
+
+  audio.loop = true;
+  audio.play().catch(e=>console.log("自動再生に失敗:",e));
+}
+
+/* ------------------------------
+画像切替 */
+function showPrevImage(){ if(!currentSpot) return; imageIndex=(imageIndex-1+currentSpot.images.length)%currentSpot.images.length; image.src=currentSpot.images[imageIndex]; }
+function showNextImage(){ if(!currentSpot) return; imageIndex=(imageIndex+1)%currentSpot.images.length; image.src=currentSpot.images[imageIndex]; }
+
+/* ------------------------------
+音声パターン切替 */
+function switchPattern(){
+  const patterns = ["A","B","C"];
+  const index = patterns.indexOf(currentPattern);
+  currentPattern = patterns[(index+1)%patterns.length];
+  updatePatternButtonText();
+  if(currentSpot){
+    audio.pause();
+    audio.src = currentSpot.audio[currentPattern];
+    audio.play().catch(e=>console.log("自動再生に失敗:",e));
+  }
+}
+
+function updatePatternButtonText(){
+  let label="";
+  switch(currentPattern){ case "A": label="English"; break; case "B": label="中文"; break; case "C": label="日本語"; break; }
+  patternBtn.innerText=label;
+}
+
+/* ------------------------------
+次のスポットへ */
+function goToNextSpot(){
+  audio.pause();
+  currentIndex++;
+  hasEnteredSpot=false;
+  currentSpot=null;
+  hideAllUI();
+}
+
+function hideAllUI(){
+  image.style.display="none";
+  nextBtn.style.display="none";
+  patternBtn.style.display="none";
+  prevBtn.style.display="none";
+  nextImgBtn.style.display="none";
+}
+
+/* ------------------------------
+GPS監視 */
+if("geolocation" in navigator){
+  navigator.geolocation.watchPosition(pos=>{
+    const corrected = kalman(pos.coords.latitude,pos.coords.longitude);
+    checkProximity(corrected.lat, corrected.lon);
+  },
+  err=> info.innerText="位置情報の取得に失敗しました",
+  { enableHighAccuracy:true, maximumAge:0, timeout:5000 });
+}
+
+/* ------------------------------
+起動時 */
+window.onload = ()=>{
+  showSpot(route[0]);
+  updatePatternButtonText();
+};
+</script>
+
+</body>
+</html>
